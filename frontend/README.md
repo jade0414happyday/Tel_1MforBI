@@ -1,23 +1,11 @@
 # TEL Frontend
 
-## Run locally
-在本機用 Python 靜態伺服器開 `frontend/index.html`。
+This frontend is a static HTML dashboard (`frontend/index.html`).
+It can run with Python built-in HTTP server.
 
-```bash
-cd frontend
-python -m http.server 5173
+## Run locally (Windows PowerShell)
 
-
-
-python -m http.server 5173 //簡易靜態伺服器
-
-open http://127.0.0.1:5173/
-New-Item -ItemType File -Path frontend\\favicon.ico -Force
-
-
-
-git add frontend/README.md frontend/favicon.ico
-
-git commit -m "chore: add local run instructions"
-git push
+```powershell
+cd "C:\Users\Liyu\OneDrive\桌面\Tel_(1M)forBI\frontend"
+py -m http.server 5173
 

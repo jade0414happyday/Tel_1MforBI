@@ -5,6 +5,7 @@ require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 const http = require("http");
 const { openConnection } = require("./db");
+const { inspectRequest } = require("./firewall");
 
 const SERVICE = "tel-api";
 const VERSION = "tel-api-profile-0.6.2";
@@ -21,8 +22,9 @@ const CORS_HEADERS = {
   "Access-Control-Max-Age": "600",
 };
 
-function sendJson(res, status, obj) {
-  res.writeHead(status, CORS_HEADERS);
+function sendJson(res, status, obj, req) {
+  const headers = (req && req._fwHeaders) || CORS_HEADERS;
+  res.writeHead(status, headers);
   res.end(JSON.stringify(obj));
 }
 
@@ -331,16 +333,16 @@ async function resolveMonthlySummaryContext(conn) {
         message: "need recognized columns for v_monthly_summary",
         version: VERSION,
         source: {
-          table: ctx.table,
-          book_col: ctx.bookCol,
-          bank_col: ctx.bankCol,
-          month_col: ctx.monthCol,
-          inflow_col: ctx.inflowCol,
-          outflow_col: ctx.outflowCol,
-          net_col: ctx.netCol,
-          txn_count_col: ctx.txnCountCol,
-          missing_amount_txn_count_col: ctx.missingAmountTxnCountCol,
-        },
+  table: ctx.table,
+  book_col: ctx.bookCol,
+  bank_col: ctx.bankCol,
+  month_col: ctx.monthCol,
+  inflow_col: ctx.inflowCol,
+  outflow_col: ctx.outflowCol,
+  net_col: ctx.netCol,
+  txn_count_col: ctx.txnCountCol,
+  missing_amount_txn_count_col: ctx.missingAmountTxnCountCol,
+},
         columns: cols,
       },
     };
@@ -391,6 +393,57 @@ function stressReason(row) {
   if (missingAmountTxnCount > 0) reasons.push("MISSING_AMOUNT");
 
   return reasons.join("+");
+}
+
+function clampScore(n) {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function deriveHudProfile(metrics) {
+  const income = Number(metrics.income || 0);
+  const expense = Number(metrics.expense || 0);
+  const safety_margin = Number(metrics.safety_margin || 0);
+  const missing_amount_txn_count = Number(metrics.missing_amount_txn_count || 0);
+  const row_count = Number(metrics.row_count || 0);
+
+  if (row_count === 0) {
+    return {
+      userType: "Guardian",
+      liquidityScore: 0,
+      statusColor: "blue",
+      navMessage: "查無月資料，先確認區間與匯入狀態。",
+    };
+  }
+
+  let userType = "Pilot";
+  let statusColor = "yellow";
+  let navMessage = "現金流可控，但緩衝仍薄，先穩住。";
+
+  if (missing_amount_txn_count > 0) {
+    userType = "Guardian";
+    statusColor = "blue";
+    navMessage = "先補齊缺漏金額，再判讀風險。";
+  } else if (safety_margin < 0) {
+    userType = "Adventurer";
+    statusColor = "red";
+    navMessage = "目前支出高於流入，先縮減支出。";
+  } else if (income > 0 && safety_margin / income >= 0.2) {
+    userType = "Builder";
+    statusColor = "green";
+    navMessage = "現金流有餘裕，可持續累積。";
+  }
+
+  const liquidityScore = clampScore(
+    50 + 50 * (safety_margin / Math.max(expense, 1))
+  );
+
+  return {
+    userType,
+    liquidityScore,
+    statusColor,
+    navMessage,
+  };
 }
 
 async function dbPing() {
@@ -698,6 +751,53 @@ async function fetchMonthlySummaryRows(conn, query) {
   return { ok: true, ctx, rows };
 }
 
+async function profileOverview(rawQ) {
+  const parsed = normalizeMonthRangeQuery(rawQ);
+  if (!parsed.ok) return { status: parsed.status, body: parsed.body };
+
+  const query = parsed.query;
+
+  const conn = await openConnection();
+  try {
+    const fetched = await fetchMonthlySummaryRows(conn, query);
+    if (!fetched.ok) return { status: fetched.status, body: fetched.body };
+
+    const metrics = fetched.rows.reduce(
+      (acc, row) => {
+        acc.income += toNumberOrNull(row.inflow) ?? 0;
+        acc.expense += toNumberOrNull(row.outflow) ?? 0;
+        acc.safety_margin += toNumberOrNull(row.net) ?? 0;
+        acc.missing_amount_txn_count += toNumberOrNull(row.missing_amount_txn_count) ?? 0;
+        acc.row_count += 1;
+        return acc;
+      },
+      {
+        income: 0,
+        expense: 0,
+        safety_margin: 0,
+        missing_amount_txn_count: 0,
+        row_count: 0,
+      }
+    );
+
+    const profile = deriveHudProfile(metrics);
+
+    return {
+      status: 200,
+      body: {
+        ok: 1,
+        version: VERSION,
+        route: "/profile",
+        query,
+        ...profile,
+        metrics,
+      },
+    };
+  } finally {
+    await conn.end();
+  }
+}
+
 async function profileMonthlySummary(rawQ) {
   const parsed = normalizeMonthRangeQuery(rawQ);
   if (!parsed.ok) return { status: parsed.status, body: parsed.body };
@@ -805,6 +905,10 @@ async function handleRequest(req) {
     return { status: 200, body: await dbPing() };
   }
 
+  if (req.method === "GET" && pathname === "/profile") {
+    return profileOverview(q);
+  }
+
   if (req.method === "GET" && pathname === "/profile/txns") {
     return profileTxns(q);
   }
@@ -840,15 +944,16 @@ async function handleRequest(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (!inspectRequest(req, res)) return;
   try {
     const out = await handleRequest(req);
-    return sendJson(res, out.status, out.body);
+    return sendJson(res, out.status, out.body, req);
   } catch (e) {
     return sendJson(res, 500, {
       error: "server_error",
       message: e && e.message ? e.message : String(e),
       version: VERSION,
-    });
+    }, req);
   }
 });
 

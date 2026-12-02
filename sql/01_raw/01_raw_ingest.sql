@@ -68,70 +68,36 @@ SET @unknown_cat1_id := (
 );
 
 -- grow dim lists from v_SinoPac_pretty
+
+-- dim_account (bank + book)
 INSERT IGNORE INTO dim_account (bank_name, account_book)
-SELECT DISTINCT 'SinoPac', p.`帳簿`
-FROM v_SinoPac_pretty p
-WHERE p.`帳簿` IS NOT NULL AND p.`帳簿` <> '';
-
-INSERT IGNORE INTO dim_channel (channel_name)
-SELECT DISTINCT p.`渠道提示`
-FROM v_SinoPac_pretty p
-WHERE p.`渠道提示` IS NOT NULL AND p.`渠道提示` <> '';
-
-INSERT IGNORE INTO dim_merchant (merchant_name)
-SELECT DISTINCT p.`對手方提示`
-FROM v_SinoPac_pretty p
-WHERE p.`對手方提示` IS NOT NULL AND p.`對手方提示` <> '';
-
-INSERT IGNORE INTO dim_category (parent_category_id, category_name, level)
-SELECT DISTINCT NULL, p.`類別1`, 1
-FROM v_SinoPac_pretty p
-WHERE p.`類別1` IS NOT NULL AND p.`類別1` <> '';
-
-INSERT IGNORE INTO dim_category (parent_category_id, category_name, level)
-SELECT DISTINCT c1.category_id, p.`類別2`, 2
-FROM v_SinoPac_pretty p
-JOIN dim_category c1
-  ON c1.parent_category_id IS NULL
- AND c1.level = 1
- AND c1.category_name = p.`類別1`
-WHERE p.`類別2` IS NOT NULL AND p.`類別2` <> '';
-
--- B1/B2 規則分類版（用 淨額 + 摘要 + 對手方提示）
-INSERT IGNORE INTO dim_category (parent_category_id, category_name, level)
-SELECT DISTINCT NULL,
-  CASE
-    WHEN p.`淨額` > 0 AND p.`摘要` LIKE '%薪%' THEN '收入'
-    WHEN p.`淨額` > 0                          THEN '存入'
-    WHEN p.`淨額` < 0                          THEN '支出'
-    WHEN p.`摘要` LIKE 'CD%'                   THEN '轉帳'
-    ELSE '其他'
-  END,
-  1
+SELECT 'SinoPac', p.帳簿
 FROM v_SinoPac_pretty p;
 
+-- dim_channel
+INSERT IGNORE INTO dim_channel (channel_name)
+SELECT DISTINCT COALESCE(p.渠道提示, 'UNKNOWN')
+FROM v_SinoPac_pretty p;
+
+-- dim_merchant
+INSERT IGNORE INTO dim_merchant (merchant_name)
+SELECT DISTINCT COALESCE(p.對手方提示, 'UNKNOWN')
+FROM v_SinoPac_pretty p;
+
+-- dim_category level-1
 INSERT IGNORE INTO dim_category (parent_category_id, category_name, level)
-SELECT DISTINCT c1.category_id,
-  CASE
-    WHEN p.`摘要` LIKE '%薪%' THEN '薪資'
-    WHEN p.`摘要` LIKE 'CD%' THEN '轉帳'
-    WHEN p.`淨額` < 0 AND COALESCE(p.`對手方提示`, '') <> '' THEN CONCAT('支出-', p.`對手方提示`)
-    WHEN p.`淨額` > 0 AND COALESCE(p.`對手方提示`, '') <> '' THEN CONCAT('存入-', p.`對手方提示`)
-    ELSE '一般'
-  END,
-  2
+SELECT DISTINCT NULL, COALESCE(p.類別1, 'UNKNOWN'), 1
+FROM v_SinoPac_pretty p;
+
+-- dim_category level-2 (needs level-1 parent)
+INSERT IGNORE INTO dim_category (parent_category_id, category_name, level)
+SELECT DISTINCT c1.category_id, p.類別2, 2
 FROM v_SinoPac_pretty p
 JOIN dim_category c1
   ON c1.parent_category_id IS NULL
  AND c1.level = 1
- AND c1.category_name =
-  CASE
-    WHEN p.`淨額` > 0 AND p.`摘要` LIKE '%薪%' THEN '收入'
-    WHEN p.`淨額` > 0                          THEN '存入'
-    WHEN p.`淨額` < 0                          THEN '支出'
-    WHEN p.`摘要` LIKE 'CD%'                   THEN '轉帳'
-    ELSE '其他'
-  END;
+ AND c1.category_name = COALESCE(p.類別1, 'UNKNOWN')
+WHERE p.類別2 IS NOT NULL;
 
 -- fact_txn
 CREATE TABLE fact_txn (
